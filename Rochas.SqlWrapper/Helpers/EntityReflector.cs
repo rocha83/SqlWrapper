@@ -275,14 +275,16 @@ namespace Rochas.SqlWrapper.Helpers
 
                         break;
                     case SQL.DataType.DateTime:
-                        if (!(((DateTime)columnValue).Equals(DateTime.MinValue)))
-                        {
-                            // DateTime sempre completo, em qualquer acao (Add/Update/...):
-                            // NormalDate aqui truncava a hora no UPDATE (hotfix 1.5.1).
-                            columnValue = "'" + ((DateTime)columnValue).ToString(DateTimeFormat.CompleteDateTime) + "'";
-                        }
-                        else
+                        if (((DateTime)columnValue).Equals(DateTime.MinValue))
                             columnValue = SqlDefaultValue.Null;
+                        else if (action == PersistenceAction.Add || action == PersistenceAction.Update)
+                        {
+                            // DateTime sempre completo, em qualquer acao de escrita:
+                            // NormalDate aqui truncava a hora no UPDATE (hotfix 1.5.1).
+                            columnValue = "'" + ((DateTime)columnValue).ToString(DateTimeFormat.CompleteDateTime, CultureInfo.InvariantCulture) + "'";
+                        }
+                        // Em filtros (Query/Get/Count/Remove) o valor permanece DateTime;
+                        // o literal é montado de forma invariante em SetFilterSqlParameters.
                         break;
                     case SQL.DataType.DateOnly:
                         // Sem referência de tipo (netstandard2.1): ISO via IFormattable; default vira NULL
@@ -296,7 +298,7 @@ namespace Rochas.SqlWrapper.Helpers
                     case SQL.DataType.Float:
                     case SQL.DataType.Double:
                     case SQL.DataType.Decimal:
-                        columnValue = columnValue.ToString().Replace(",", ".");
+                        columnValue = Convert.ToString(columnValue, CultureInfo.InvariantCulture);
                         break;
                     case SQL.DataType.Guid:
                         if (((Guid)columnValue == Guid.Empty) && action != PersistenceAction.Add)
@@ -392,9 +394,9 @@ namespace Rochas.SqlWrapper.Helpers
             if (value == null) return true;
             if (value is Guid guid && guid == Guid.Empty) return true;
             if (value is DateTime dt && dt == DateTime.MinValue) return true;
-            var strVal = value.ToString().Trim();
-			return string.IsNullOrWhiteSpace(strVal)
-                || (double.TryParse(strVal, out double fake) && (fake == 0));
+            var strVal = Convert.ToString(value, CultureInfo.InvariantCulture).Trim();
+            return string.IsNullOrWhiteSpace(strVal)
+                || (double.TryParse(strVal, NumberStyles.Any, CultureInfo.InvariantCulture, out double fake) && (fake == 0));
 		}
 
         public static void SetFilterPrimaryKey(object entity, PropertyInfo[] entityProps, object filterEntity)
@@ -532,8 +534,10 @@ namespace Rochas.SqlWrapper.Helpers
                     var lkdRangeProp = entityProps.FirstOrDefault(lkp => lkp.Name.Equals(linkedRangePropName));
                     if (lkdRangeProp != null)
                     {
-                        result.Add(columnName,
-                            new object[] { prop.GetValue(entity), lkdRangeProp.GetValue(entity) });
+                        var fromValue = prop.GetValue(entity);
+                        var toValue = lkdRangeProp.GetValue(entity);
+                        if (!IsEmptyRangeBound(fromValue) || !IsEmptyRangeBound(toValue))
+                            result.Add(columnName, new object[] { fromValue, toValue });
                     }
                     else
                         throw new Exception("Linked range property not found.");
@@ -541,6 +545,16 @@ namespace Rochas.SqlWrapper.Helpers
             }
 
             return result;
+        }
+
+        private static bool IsEmptyRangeBound(object value)
+        {
+            if (value == null) return true;
+            if (value is DateTime dateValue) return dateValue == DateTime.MinValue;
+            if (value is Guid guidValue) return guidValue == Guid.Empty;
+            var text = Convert.ToString(value, CultureInfo.InvariantCulture);
+            return string.IsNullOrWhiteSpace(text)
+                || (double.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var number) && number == 0);
         }
 
         public static IList CreateTypedList(PropertyInfo child)
@@ -672,6 +686,9 @@ namespace Rochas.SqlWrapper.Helpers
 
                 if (filter.Length > 0)
                     foreach (var flt in filter)
+                    {
+                        if (flt == null)
+                            continue;
                         if (!flt.ToString().Contains("."))
                         {
                             foreach (var prp in objProps)
@@ -682,12 +699,15 @@ namespace Rochas.SqlWrapper.Helpers
                         {
                             var child = flt.ToString().Split('.');
                             var childSource = source.GetType().GetProperty(child[0]);
+                            if (childSource == null)
+                                continue;
                             var childInstance = childSource.GetValue(source, null);
                             if (childInstance == null)
                                 childInstance = Activator.CreateInstance(childSource.PropertyType);
                             var childProp = childInstance.GetType().GetProperty(child[1]);
                             if (childProp != null) result.Add(childProp);
                         }
+                    }
                 else
                 {
                     foreach (var prp in objProps)

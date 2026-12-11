@@ -4,6 +4,7 @@ using System.Text;
 using System.Linq;
 using System.Reflection;
 using System.Collections.Generic;
+using System.Globalization;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 using Rochas.Data.Specification.Annotations;
@@ -46,13 +47,16 @@ namespace Rochas.SqlWrapper.Helpers
 		{
 			if (filterColumnValue is bool boolValue && !boolValue)
 				return false;
-			return rangeFilter
-				|| (filterColumnValue != null
-					&& filterColumnValue.ToString() != SqlDefaultValue.Null
-					&& filterColumnValue.ToString() != SqlDefaultValue.Zero
-					&& filterColumnValue.ToString() != "''"
-					&& !(filterColumnValue is Guid guidVal && guidVal == Guid.Empty)
-					&& !(filterColumnValue is DateTime dtVal && dtVal == DateTime.MinValue));
+			if (rangeFilter)
+				return true;
+			if (filterColumnValue == null)
+				return false;
+			var text = Convert.ToString(filterColumnValue, CultureInfo.InvariantCulture);
+			return text != SqlDefaultValue.Null
+				&& text != SqlDefaultValue.Zero
+				&& text != "''"
+				&& !(filterColumnValue is Guid guidVal && guidVal == Guid.Empty)
+				&& !(filterColumnValue is DateTime dtVal && dtVal == DateTime.MinValue);
 		}
 
 		private static bool ComputeCompareRule(PersistenceAction action, object filterColumnValue,
@@ -66,7 +70,7 @@ namespace Rochas.SqlWrapper.Helpers
 				 && !(filterColumnValue is double)
 				 && !(filterColumnValue is float)
 				 && !(filterColumnValue is decimal)
-				 && !long.TryParse(filterColumnValue.ToString(), out _)
+				 && !long.TryParse(Convert.ToString(filterColumnValue, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
 				 && !filterColumnNameLower.Contains("date")
 				 && !isKeyColumn
 				 && !isForeignKey;
@@ -89,7 +93,7 @@ namespace Rochas.SqlWrapper.Helpers
 				sb.Append(kv.Key).Append('=');
 				if (kv.Value != null)
 					foreach (var v in kv.Value)
-						sb.Append(v?.ToString() ?? "~").Append(',');
+						sb.Append(v == null ? "~" : Convert.ToString(v, CultureInfo.InvariantCulture)).Append(',');
 				sb.Append(';');
 			}
 			return sb.ToString();
@@ -427,7 +431,7 @@ namespace Rochas.SqlWrapper.Helpers
         {
             if (value is bool boolVal)
                 return (engine == DatabaseEngine.PostgreSQL) ? (boolVal ? "TRUE" : "FALSE") : (boolVal ? "1" : "0");
-            return value.ToString();
+            return value == null ? SqlDefaultValue.Null : Convert.ToString(value, CultureInfo.InvariantCulture);
         }
 
         private static void ParseGroupingAttributes(Dictionary<object, object> attributeColumnRelation, string groupAttributes, DatabaseEngine engine, ref string sqlInstruction)
@@ -617,7 +621,8 @@ namespace Rochas.SqlWrapper.Helpers
 
         public static PersistenceAction SetPersistenceAction(object entity, PropertyInfo entityKeyColumn)
         {
-            return (entityKeyColumn.GetValue(entity, null).ToString().Equals(SqlDefaultValue.Zero))
+            var keyValue = entityKeyColumn?.GetValue(entity, null);
+            return (keyValue == null || keyValue.ToString().Equals(SqlDefaultValue.Zero))
                     ? PersistenceAction.Add : PersistenceAction.Update;
         }
 
@@ -715,6 +720,17 @@ namespace Rochas.SqlWrapper.Helpers
             }
         }
 
+        private static string FormatFilterLiteral(object value)
+        {
+            if (value == null)
+                return string.Empty;
+            if (value is DateTime dateValue)
+                return "'" + dateValue.ToString(DateTimeFormat.CompleteDateTime, CultureInfo.InvariantCulture) + "'";
+            if (value is DateTimeOffset dateOffsetValue)
+                return "'" + dateOffsetValue.ToString(DateTimeFormat.CompleteDateTime, CultureInfo.InvariantCulture) + "'";
+            return Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
+        }
+
         private static void SetFilterSqlParameters(IDictionary<object, object> entitySqlFilter, string tableName, PersistenceAction action, IDictionary<string, object[]> rangeValues, ref string columnFilterList, bool filterConjunction, Dictionary<string, object> sqlParameters = null, string keyColumnName = null, DatabaseEngine engine = DatabaseEngine.SQLite)
         {
             int paramCounter = 0;
@@ -777,7 +793,13 @@ namespace Rochas.SqlWrapper.Helpers
                         rangeFilter = rangeValues.ContainsKey(columnNameStr);
                     }
 
-                    if (IsFilterValueIncluded(filterColumnValue, rangeFilter))
+                    if (rangeFilter)
+                    {
+                        if (filterColumnName != null)
+                            SetRangeFilterSql(filter, rangeValues, columnNameStr,
+                                              filterColumnName.ToString(), engine, ref columnFilterList);
+                    }
+                    else if (filterColumnName != null && IsFilterValueIncluded(filterColumnValue, false))
                     {
                         var filterColumnNameLower = filterColumnName.ToString().ToLower();
                         var isKeyColumn = string.Equals(filterColumnName.ToString(), string.Concat(tableName, ".", keyColumnName), StringComparison.OrdinalIgnoreCase);
@@ -787,40 +809,34 @@ namespace Rochas.SqlWrapper.Helpers
 
                         string comparation = string.Empty;
 
-                        var filterColumnValueStr = filterColumnValue.ToString()
+                        var filterColumnValueStr = FormatFilterLiteral(filterColumnValue)
                                                                     .Replace("(", string.Empty)
                                                                     .Replace(")", string.Empty);
 
-						if (!rangeFilter)
+                        if (filterColumnValue is bool)
                         {
-                            if (compareRule && sqlParameters != null)
-                            {
-                                // Parâmetro: valor com wildcards vai para o dictionary, SQL usa @pN
-                                var paramName = $"@p{paramCounter++}";
-                                var rawValue = filterColumnValueStr.Replace("'", string.Empty);
-                                // Garante wildcards LIKE em todos os caminhos (Query, Search, Count)
-                                if (!rawValue.StartsWith("%")) rawValue = "%" + rawValue;
-                                if (!rawValue.EndsWith("%")) rawValue = rawValue + "%";
-                                sqlParameters[paramName] = rawValue;
-                                comparation = string.Format(SqlOperator.Contains, paramName);
-                            }
-                            else
-                            {
-                                comparation = (compareRule)
-                                              ? string.Format(SqlOperator.Contains, filterColumnValueStr.Replace("'", string.Empty))
-                                              : string.Concat(SqlOperator.Equal, filterColumnValueStr);
-                            }
-
-                             if (filterColumnValue is bool)
-                                comparation = string.Concat(" = ", BooleanLiteral(filterColumnValue, engine));
-
-                            if (!filterColumnValue.Equals(false))
-                                columnFilterList += filterColumnName + comparation +
-                                    ((compareRule && !filterConjunction) ? SqlOperator.Or : SqlOperator.And);
+                            comparation = string.Concat(" = ", BooleanLiteral(filterColumnValue, engine));
+                        }
+                        else if (compareRule && sqlParameters != null)
+                        {
+                            // Parâmetro: valor com wildcards vai para o dictionary, SQL usa @pN
+                            var paramName = $"@p{paramCounter++}";
+                            var rawValue = filterColumnValueStr.Replace("'", string.Empty);
+                            // Garante wildcards LIKE em todos os caminhos (Query, Search, Count)
+                            if (!rawValue.StartsWith("%")) rawValue = "%" + rawValue;
+                            if (!rawValue.EndsWith("%")) rawValue = rawValue + "%";
+                            sqlParameters[paramName] = rawValue;
+                            comparation = string.Format(SqlOperator.Contains, paramName);
                         }
                         else
-                            SetRangeFilterSql(filter, rangeValues, columnNameStr, 
-                                              filterColumnName.ToString(), engine, ref columnFilterList);
+                        {
+                            comparation = (compareRule)
+                                          ? string.Format(SqlOperator.Contains, filterColumnValueStr.Replace("'", string.Empty))
+                                          : string.Concat(SqlOperator.Equal, filterColumnValueStr);
+                        }
+
+                        columnFilterList += filterColumnName + comparation +
+                            ((compareRule && !filterConjunction) ? SqlOperator.Or : SqlOperator.And);
                     }
                 }
 			}
@@ -842,24 +858,59 @@ namespace Rochas.SqlWrapper.Helpers
 			}
 		}
 
+        private static bool IsNumericRangeValue(object value)
+        {
+            return value != null
+                && double.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Any, CultureInfo.InvariantCulture, out _);
+        }
+
+        private static bool IsEmptyRangeNumeric(object value)
+        {
+            return value == null
+                || (double.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Any, CultureInfo.InvariantCulture, out var number) && number == 0);
+        }
+
+        private static string FormatRangeNumeric(object value)
+        {
+            return Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
+        }
+
+        private static bool IsEmptyRangeDate(object value)
+        {
+            return value == null || (value is DateTime dateValue && dateValue == DateTime.MinValue);
+        }
+
+        private static string FormatRangeDate(object value)
+        {
+            return value is DateTime dateValue
+                ? dateValue.ToString(DateTimeFormat.NormalDate, CultureInfo.InvariantCulture)
+                : string.Empty;
+        }
+
         private static void SetRangeFilterSql(KeyValuePair<object, object> filter,
                                             IDictionary<string, object[]> rangeValues, 
                                             string columnNameStr, string filterColumnName,
                                             DatabaseEngine engine,
                                             ref string columnFilterList)
         {
+            if (rangeValues == null || !rangeValues.TryGetValue(columnNameStr, out var bounds)
+                || bounds == null || bounds.Length < 2)
+                return;
+
             string rangeFrom = "'{0}'";
             string rangeTo = "'{0}'";
             string comparation = string.Empty;
 
-            var rangeFromValue = rangeValues[columnNameStr][0];
-            var isNumericRange = rangeFromValue is not null && double.TryParse(rangeFromValue.ToString(), out var fake1);
-            var isDateRange = !isNumericRange && rangeFromValue is DateTime;
+            var rangeFromValue = bounds[0];
+            var rangeToValue = bounds[1];
+            var isDateRange = rangeFromValue is DateTime || rangeToValue is DateTime;
+            var isNumericRange = !isDateRange
+                && (IsNumericRangeValue(rangeFromValue) || IsNumericRangeValue(rangeToValue));
 
-            if (isNumericRange)
-                comparation = GetNumericRangeComparation(rangeValues, columnNameStr, ref rangeFrom, ref rangeTo);
-            else if (isDateRange)
+            if (isDateRange)
                 comparation = GetDateRangeComparation(rangeValues, columnNameStr, ref rangeFrom, ref rangeTo);
+            else if (isNumericRange)
+                comparation = GetNumericRangeComparation(rangeValues, columnNameStr, ref rangeFrom, ref rangeTo);
             
             if (!string.IsNullOrWhiteSpace(comparation))
                 columnFilterList += string.Concat(QuoteIdentifier(columnNameStr, engine), " ", comparation, SqlOperator.And);
@@ -873,29 +924,29 @@ namespace Rochas.SqlWrapper.Helpers
             rangeFrom = rangeFrom.Replace("'", string.Empty);
             rangeTo = rangeTo.Replace("'", string.Empty);
 
-            var emptyRangeFrom = double.Parse(rangeValues[columnNameStr][0].ToString()) == 0;
-            var emptyRangeTo = double.Parse(rangeValues[columnNameStr][1].ToString()) == 0;
+            var emptyRangeFrom = IsEmptyRangeNumeric(rangeValues[columnNameStr][0]);
+            var emptyRangeTo = IsEmptyRangeNumeric(rangeValues[columnNameStr][1]);
 
             if (!emptyRangeFrom && !emptyRangeTo)
             {
                 rangeFrom = string.Format(rangeFrom,
-                rangeValues[columnNameStr][0].ToString());
+                FormatRangeNumeric(rangeValues[columnNameStr][0]));
                 rangeTo = string.Format(rangeTo,
-                rangeValues[columnNameStr][1].ToString());
+                FormatRangeNumeric(rangeValues[columnNameStr][1]));
 
                 result = string.Format(SqlOperator.Between, rangeFrom, rangeTo);
             }
             else if (!emptyRangeFrom && emptyRangeTo)
             {
                 rangeFrom = string.Format(rangeFrom,
-                rangeValues[columnNameStr][0].ToString());
+                FormatRangeNumeric(rangeValues[columnNameStr][0]));
 
                 result = string.Concat(SqlOperator.MajorOrEqual, rangeFrom);
             }
             else if (emptyRangeFrom && !emptyRangeTo)
             {
                 rangeTo = string.Format(rangeTo,
-                rangeValues[columnNameStr][1].ToString());
+                FormatRangeNumeric(rangeValues[columnNameStr][1]));
 
                 result = string.Concat(SqlOperator.LessOrEqual, rangeTo);
             }
@@ -910,29 +961,29 @@ namespace Rochas.SqlWrapper.Helpers
             var result = string.Empty;
             var fromVal = rangeValues[columnNameStr][0];
             var toVal = rangeValues[columnNameStr][1];
-            var emptyRangeFrom = fromVal is null || (DateTime)fromVal == DateTime.MinValue;
-            var emptyRangeTo = toVal is null || (DateTime)toVal == DateTime.MinValue;
+            var emptyRangeFrom = IsEmptyRangeDate(fromVal);
+            var emptyRangeTo = IsEmptyRangeDate(toVal);
 
             if (!emptyRangeFrom && !emptyRangeTo)
             {
                 rangeFrom = string.Format(rangeFrom,
-                ((DateTime)rangeValues[columnNameStr][0]).ToString(DateTimeFormat.NormalDate));
+                FormatRangeDate(rangeValues[columnNameStr][0]));
                 rangeTo = string.Format(rangeTo,
-                    ((DateTime)rangeValues[columnNameStr][1]).ToString(DateTimeFormat.NormalDate));
+                    FormatRangeDate(rangeValues[columnNameStr][1]));
 
                 result = string.Format(SqlOperator.Between, rangeFrom, rangeTo);
             }
             else if (!emptyRangeFrom && emptyRangeTo)
             {
                 rangeFrom = string.Format(rangeFrom,
-                ((DateTime)rangeValues[columnNameStr][0]).ToString(DateTimeFormat.NormalDate));
+                FormatRangeDate(rangeValues[columnNameStr][0]));
 
                 result = string.Concat(SqlOperator.MajorOrEqual, rangeFrom);
             }
             else if (emptyRangeFrom && !emptyRangeTo)
             {
                 rangeTo = string.Format(rangeTo,
-                ((DateTime)rangeValues[columnNameStr][1]).ToString(DateTimeFormat.NormalDate));
+                FormatRangeDate(rangeValues[columnNameStr][1]));
 
                 result = string.Concat(SqlOperator.LessOrEqual, rangeTo);
             }
